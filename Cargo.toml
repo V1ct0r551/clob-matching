@@ -1,0 +1,13 @@
+[package]
+name = "clob-rs"
+version = "0.1.0"
+edition = "2021"
+description = "In-memory CLOB matching engine inspired by Polymarket"
+
+[dependencies]
+rust_decimal = "1.33"
+rust_decimal_macros = "1.33"
+thiserror = "1.0"
+
+[dev-dependencies]
+pretty_assertions = "1.4"
