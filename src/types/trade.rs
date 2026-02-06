@@ -11,6 +11,10 @@ pub enum MatchType {
     Mint,
     /// SELL vs SELL (YES + NO): Merge tokens to collateral
     Merge,
+    /// Cross-question conversion (NegRisk):
+    /// BUY YES_i matches with SELL NO_j (for all j != i)
+    /// Example: BUY YES_C + SELL NO_A + SELL NO_B → Convert
+    Convert,
 }
 
 /// A single fill

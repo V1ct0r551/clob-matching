@@ -104,6 +104,16 @@ impl OrderBook {
         self.asks.first_key_value().map(|(_, level)| level.price)
     }
 
+    /// Get best bid level (immutable)
+    pub fn best_bid_level(&self) -> Option<&PriceLevel> {
+        self.bids.first_key_value().map(|(_, level)| level)
+    }
+
+    /// Get best ask level (immutable)
+    pub fn best_ask_level(&self) -> Option<&PriceLevel> {
+        self.asks.first_key_value().map(|(_, level)| level)
+    }
+
     /// Get best bid level (mutable)
     pub fn best_bid_level_mut(&mut self) -> Option<&mut PriceLevel> {
         self.bids.first_entry().map(|e| e.into_mut())

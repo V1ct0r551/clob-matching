@@ -7,10 +7,11 @@
 3. [系统架构](#3-系统架构)
 4. [数据结构设计](#4-数据结构设计)
 5. [撮合算法](#5-撮合算法)
-6. [API设计](#6-api设计)
-7. [使用示例](#7-使用示例)
-8. [测试策略](#8-测试策略)
-9. [扩展性考虑](#9-扩展性考虑)
+6. [对称性设计](#6-对称性设计)
+7. [API设计](#7-api设计)
+8. [使用示例](#8-使用示例)
+9. [测试策略](#9-测试策略)
+10. [扩展性考虑](#10-扩展性考虑)
 
 ---
 
@@ -143,6 +144,36 @@ Bob:   SELL 100 NO  @ $0.50  (愿意以 $50 出售)
   4. 剩余 $10 作为盈余分配
 
 原理: 1 YES + 1 NO 可以赎回 $1 USDC（通过 CTF mergePositions）
+```
+
+#### CONVERT（跨问题转换撮合）- NegRisk 特有
+
+```
+场景: 多元市场中的跨问题套利
+
+在 3 候选人选举中 (Alice, Bob, Carol):
+  约束: 只有一人能赢
+  等价关系: NO_A + NO_B = YES_C + $1
+
+证明:
+  - 如果 Alice 赢: NO_A = $0, NO_B = $1 → 总价值 = $1 = YES_C($1) + $1 ✓
+  - 如果 Bob 赢:   NO_A = $1, NO_B = $0 → 总价值 = $1 = YES_C($0) + $1 ✓
+  - 如果 Carol 赢: NO_A = $1, NO_B = $1 → 总价值 = $2 = YES_C($1) + $1 ✓
+
+撮合示例:
+  Seller_A: SELL NO_A @ $0.35
+  Seller_B: SELL NO_B @ $0.35
+  Buyer:    BUY YES_C @ $0.30
+
+条件: sum(NO prices) + YES price >= 1.0 (0.35 + 0.35 + 0.30 = 1.00 ✓)
+
+执行:
+  1. Buyer 想买 YES_C，无需直接找到 YES_C 卖家
+  2. 系统发现可以通过收购 NO_A + NO_B 来合成 YES_C
+  3. 用 $0.70 买入 NO_A + NO_B，加上 Buyer 的 $0.30 = $1
+  4. 转换后 Buyer 获得 YES_C，Sellers 获得 USDC
+
+原理: 在 N 结果市场中，持有 N-1 个 NO tokens = YES_剩余 + $(N-2) 抵押品
 ```
 
 ### 2.4 费用公式
@@ -400,7 +431,7 @@ pub struct Trade {
     pub taker_order_id: OrderId,
     pub maker_order_id: OrderId,
     pub token_id: TokenId,
-    pub match_type: MatchType,  // Complementary / Mint / Merge
+    pub match_type: MatchType,  // Complementary / Mint / Merge / Convert
     pub price: Decimal,
     pub size: Decimal,
     pub taker_side: Side,
@@ -472,7 +503,13 @@ fn match_order(&mut self, market_id: &str, mut taker_order: Order) -> Result<Mat
         self.match_complement(market_id, &mut taker_order, &mut result)?;
     }
 
-    // Phase 3: 剩余订单加入订单簿
+    // Phase 3: CONVERT - 跨问题转换（仅 NegRisk 多元市场）
+    // BUY YES_i 可以匹配所有其他问题的 SELL NO_j
+    if taker_order.remaining > Decimal::ZERO {
+        self.match_cross_question_convert(market_id, &mut taker_order, &mut result)?;
+    }
+
+    // Phase 4: 剩余订单加入订单簿
     if taker_order.remaining > Decimal::ZERO && taker_order.is_active() {
         let book = self.get_book_mut(market_id, taker_order.token_id);
         book.add_order(taker_order.clone());
@@ -603,9 +640,302 @@ loop {
 
 ---
 
-## 6. API设计
+## 6. 对称性设计
 
-### 6.1 Exchange（二元市场API）
+本章详细阐述 CLOB 撮合引擎如何通过数学等价关系保证市场的对称性，这是 Polymarket 设计的核心创新。
+
+### 6.1 对称性概念
+
+**对称性**指的是：在预测市场中，对某个结果持有"支持"和"反对"立场应该在经济上等价。这确保了：
+
+1. **流动性聚合**：买 YES 和卖 NO 可以共享流动性
+2. **无套利**：不存在无风险获利机会
+3. **价格一致性**：`P(YES) + P(NO) = 1` 始终成立
+
+```
+核心等价关系:
+┌─────────────────────────────────────────────────────────┐
+│  BUY YES  ≡  SELL NO   (我认为会发生 = 我反对不会发生)    │
+│  SELL YES ≡  BUY NO    (我反对会发生 = 我认为不会发生)    │
+└─────────────────────────────────────────────────────────┘
+```
+
+### 6.2 二元市场对称性
+
+#### 6.2.1 Token 等价关系
+
+在二元市场中，YES 和 NO token 之间存在基本等价关系：
+
+```
+$1 USDC ⟷ 1 YES + 1 NO
+
+证明:
+- 无论事件结果如何，(YES + NO) 总价值 = $1
+- 如果事件发生: YES = $1, NO = $0 → 总计 $1
+- 如果不发生:   YES = $0, NO = $1 → 总计 $1
+```
+
+#### 6.2.2 四种撮合如何保证对称性
+
+| 撮合类型 | 参与方 | 对称性保证 |
+|----------|--------|------------|
+| COMPLEMENTARY | BUY vs SELL 同一token | 直接交换，无需转换 |
+| MINT | BUY YES + BUY NO | 用 $1 铸造新的 token 对 |
+| MERGE | SELL YES + SELL NO | 销毁 token 对换回 $1 |
+
+#### 6.2.3 MINT 对称性详解
+
+```
+场景: Alice 想买 YES，Bob 想买 NO
+
+传统做法:
+  Alice: 等待有人卖 YES ❌ 可能无流动性
+  Bob:   等待有人卖 NO  ❌ 可能无流动性
+
+MINT 对称性:
+  Alice: BUY YES @ 0.60  ($60 意愿)
+  Bob:   BUY NO  @ 0.50  ($50 意愿)
+
+  条件检查: 0.60 + 0.50 = 1.10 >= 1.0 ✓
+
+  执行:
+    1. Alice 投入 $60，Bob 投入 $50，共 $110
+    2. 用 $100 铸造 100 个 (YES, NO) 对
+    3. Alice 获得 100 YES，Bob 获得 100 NO
+    4. 剩余 $10 按比例分配
+
+  结果: 双方都获得了想要的 token，无需等待卖方！
+
+等价视角:
+  Alice 买 YES @ 0.60 ≡ Alice 卖 NO @ 0.40 (因为 1-0.60=0.40)
+  Bob   买 NO  @ 0.50 ≡ Bob   卖 YES @ 0.50
+
+  所以 MINT 本质上是:
+    Alice 卖 NO @ 0.40 → Bob
+    Bob   卖 YES @ 0.50 → Alice
+    + 系统铸造新 token 来完成交割
+```
+
+#### 6.2.4 MERGE 对称性详解
+
+```
+场景: Alice 持有 YES 想卖，Bob 持有 NO 想卖
+
+传统做法:
+  Alice: 等待买 YES 的人 ❌
+  Bob:   等待买 NO 的人  ❌
+
+MERGE 对称性:
+  Alice: SELL YES @ 0.40  (愿意接受 $40)
+  Bob:   SELL NO  @ 0.50  (愿意接受 $50)
+
+  条件检查: 0.40 + 0.50 = 0.90 <= 1.0 ✓
+
+  执行:
+    1. Alice 投入 100 YES，Bob 投入 100 NO
+    2. 100 个 (YES, NO) 对合并为 $100 USDC
+    3. Alice 获得 $40，Bob 获得 $50
+    4. 剩余 $10 作为盈余
+
+  结果: 双方都卖出了持仓，无需等待买方！
+
+等价视角:
+  Alice 卖 YES @ 0.40 ≡ Alice 买 NO @ 0.60
+  Bob   卖 NO  @ 0.50 ≡ Bob   买 YES @ 0.50
+
+  MERGE 本质: 用 token 互换 + 系统回收抵押品
+```
+
+#### 6.2.5 费用对称性
+
+费用公式设计为对称的，确保买 YES 和卖 NO 的费用相同：
+
+```rust
+fee = rate × min(price, 1 - price) × tokens
+
+示例:
+  BUY  YES @ 0.70: fee = rate × min(0.70, 0.30) × tokens = rate × 0.30 × tokens
+  SELL NO  @ 0.30: fee = rate × min(0.30, 0.70) × tokens = rate × 0.30 × tokens
+
+  → 费用完全相同！
+```
+
+```
+费用分布图:
+
+fee
+ ↑
+ │      ╱╲
+ │     ╱  ╲
+ │    ╱    ╲
+ │   ╱      ╲
+ │  ╱        ╲
+ │ ╱          ╲
+ ├────────────────→ price
+ 0   0.25  0.5  0.75  1.0
+
+- 价格 0.5 时费用最高 (最不确定)
+- 价格接近 0 或 1 时费用最低 (几乎确定)
+```
+
+### 6.3 NegRisk 多元市场对称性
+
+多元市场（N 个互斥结果）的对称性更加复杂，需要额外的跨问题转换机制。
+
+#### 6.3.1 市场结构
+
+```
+选举市场: "谁会赢？" (3 候选人)
+
+┌──────────────────────────────────────────────────────────────┐
+│  Question 0 (Alice)    Question 1 (Bob)    Question 2 (Carol) │
+│  ┌─────────────────┐   ┌─────────────────┐  ┌─────────────────┐│
+│  │ YES_A    NO_A   │   │ YES_B    NO_B   │  │ YES_C    NO_C   ││
+│  └─────────────────┘   └─────────────────┘  └─────────────────┘│
+│                                                                │
+│  约束: 只有一个问题能解析为 YES (互斥性)                         │
+│  价格: P(YES_A) + P(YES_B) + P(YES_C) ≈ 1                      │
+└──────────────────────────────────────────────────────────────┘
+```
+
+#### 6.3.2 问题内对称性 (与二元市场相同)
+
+每个问题内部都是一个二元市场，具有完整的 MINT/MERGE 对称性：
+
+```
+Question 0 (Alice):
+  BUY YES_A + BUY NO_A → MINT
+  SELL YES_A + SELL NO_A → MERGE
+```
+
+#### 6.3.3 跨问题对称性 (NegRisk 核心)
+
+**关键洞察**: 在 N 个互斥结果中，持有 N-1 个 NO tokens 等价于持有剩余那个 YES token。
+
+```
+数学证明 (3 候选人):
+
+NO_A + NO_B = YES_C + $1
+
+验证各种情况:
+┌────────────────┬────────────────┬────────────────┬─────────────┐
+│ 结果           │ NO_A 价值      │ NO_B 价值      │ YES_C 价值  │
+├────────────────┼────────────────┼────────────────┼─────────────┤
+│ Alice 赢       │ $0             │ $1             │ $0          │
+│ Bob 赢         │ $1             │ $0             │ $0          │
+│ Carol 赢       │ $1             │ $1             │ $1          │
+└────────────────┴────────────────┴────────────────┴─────────────┘
+
+左边 (NO_A + NO_B):
+  - Alice 赢: $0 + $1 = $1
+  - Bob 赢:   $1 + $0 = $1
+  - Carol 赢: $1 + $1 = $2
+
+右边 (YES_C + $1):
+  - Alice 赢: $0 + $1 = $1 ✓
+  - Bob 赢:   $0 + $1 = $1 ✓
+  - Carol 赢: $1 + $1 = $2 ✓
+
+在所有情况下，两边价值相等！
+```
+
+#### 6.3.4 CONVERT 撮合实现
+
+```
+场景: 我想买 YES_C，但 YES_C 订单簿没有卖家
+
+传统做法: 等待有人卖 YES_C ❌
+
+CONVERT 对称性:
+  我:        BUY  YES_C @ 0.30
+  Seller_A:  SELL NO_A  @ 0.35
+  Seller_B:  SELL NO_B  @ 0.35
+
+条件检查:
+  sum(NO_prices) + YES_price >= 1.0
+  0.35 + 0.35 + 0.30 = 1.00 ✓
+
+  等价形式: sum(NO_prices) <= 1 - YES_price
+  0.35 + 0.35 = 0.70 <= 0.70 ✓
+
+执行流程:
+  ┌─────────────────────────────────────────────────────────┐
+  │  1. 收购 NO_A @ 0.35 和 NO_B @ 0.35                      │
+  │     → 支付: $0.35 + $0.35 = $0.70                       │
+  │                                                         │
+  │  2. 使用等价关系转换:                                     │
+  │     NO_A + NO_B = YES_C + $1                            │
+  │                                                         │
+  │  3. 结果:                                                │
+  │     - 买方获得 YES_C                                     │
+  │     - 系统回收 NO_A + NO_B                               │
+  │     - $0.70 (NO sellers) + $0.30 (YES buyer) = $1 抵押品 │
+  └─────────────────────────────────────────────────────────┘
+```
+
+#### 6.3.5 一般化公式 (N 个结果)
+
+```
+N 结果市场中的等价关系:
+
+∑(NO_i for i ≠ k) = YES_k + $(N-2)
+
+示例:
+  2 结果: NO_A = YES_B + $0  (即 NO_A = YES_B)
+  3 结果: NO_A + NO_B = YES_C + $1
+  4 结果: NO_A + NO_B + NO_C = YES_D + $2
+  N 结果: ∑(N-1个NO) = YES_剩余 + $(N-2)
+```
+
+### 6.4 对称性保证总结
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                        对称性层次结构                            │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                 │
+│  Level 1: Token 等价                                            │
+│  ├── $1 ⟷ YES + NO                                             │
+│  └── 基础：铸造和合并操作                                         │
+│                                                                 │
+│  Level 2: 订单等价 (问题内)                                       │
+│  ├── BUY YES @ p  ⟷  SELL NO @ (1-p)                           │
+│  ├── SELL YES @ p ⟷  BUY NO @ (1-p)                            │
+│  └── 实现：MINT / MERGE 撮合                                     │
+│                                                                 │
+│  Level 3: 跨问题等价 (NegRisk)                                   │
+│  ├── ∑(NO_others) ⟷ YES_i + $(N-2)                             │
+│  └── 实现：CONVERT 撮合                                          │
+│                                                                 │
+│  Level 4: 费用对称                                               │
+│  ├── fee(BUY YES @ p) = fee(SELL NO @ (1-p))                   │
+│  └── 实现：min(p, 1-p) 公式                                      │
+│                                                                 │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### 6.5 实现验证
+
+对称性通过以下测试验证：
+
+```rust
+// 二元市场对称性测试
+#[test] fn test_mint_symmetry()    // BUY YES + BUY NO → MINT
+#[test] fn test_merge_symmetry()   // SELL YES + SELL NO → MERGE
+#[test] fn test_auto_merge()       // 自动触发 MERGE
+
+// NegRisk 对称性测试
+#[test] fn test_cross_question_convert_basic()          // 基础 3 候选人转换
+#[test] fn test_cross_question_convert_4_candidates()   // 4 候选人转换
+#[test] fn test_cross_question_convert_partial()        // 部分成交
+#[test] fn test_cross_question_convert_with_complementary() // 组合撮合
+```
+
+---
+
+## 7. API设计
+
+### 8.1 Exchange（二元市场API）
 
 ```rust
 pub struct Exchange {
@@ -722,9 +1052,9 @@ pub enum ClobError {
 
 ---
 
-## 7. 使用示例
+## 8. 使用示例
 
-### 7.1 二元市场基础用法
+### 8.1 二元市场基础用法
 
 ```rust
 use clob_rs::{Exchange, Side};
@@ -753,7 +1083,7 @@ fn main() {
 }
 ```
 
-### 7.2 MINT撮合示例
+### 8.2 MINT撮合示例
 
 ```rust
 // Charlie 想买 YES @ $0.60
@@ -769,7 +1099,7 @@ assert_eq!(result.trades[0].match_type, MatchType::Mint);
 // Charlie 获得 100 YES，David 获得 100 NO
 ```
 
-### 7.3 多元市场示例
+### 8.3 多元市场示例
 
 ```rust
 use clob_rs::{MultiExchange, Side};
@@ -802,9 +1132,9 @@ assert_eq!(market.result_index, Some(0));
 
 ---
 
-## 8. 测试策略
+## 9. 测试策略
 
-### 8.1 单元测试
+### 9.1 单元测试
 
 **calculator.rs 测试**：
 - `test_crossing_buy_vs_sell`: 买卖交叉判断
@@ -812,7 +1142,7 @@ assert_eq!(market.result_index, Some(0));
 - `test_crossing_merge`: MERGE条件判断
 - `test_fee_calculation`: 费用计算验证
 
-### 8.2 集成测试
+### 9.2 集成测试
 
 **matching_tests.rs**（二元市场）：
 
@@ -843,7 +1173,7 @@ assert_eq!(market.result_index, Some(0));
 | `test_multi_outcome_orderbook` | 订单簿快照 |
 | `test_multi_outcome_cancel` | 订单取消 |
 
-### 8.3 运行测试
+### 9.3 运行测试
 
 ```bash
 # 运行所有测试
@@ -858,16 +1188,16 @@ cargo test -- --nocapture
 
 ---
 
-## 9. 扩展性考虑
+## 10. 扩展性考虑
 
-### 9.1 当前限制
+### 10.1 当前限制
 
 1. **内存存储**：所有数据在内存中，重启后丢失
 2. **单线程**：无并发支持
 3. **无持久化**：订单和交易历史不保存
 4. **简化的Token模型**：未实现实际的Token转账
 
-### 9.2 生产级扩展方向
+### 10.2 生产级扩展方向
 
 #### 持久化层
 
@@ -937,7 +1267,7 @@ trait TokenOperations {
 }
 ```
 
-### 9.3 性能优化
+### 10.3 性能优化
 
 1. **订单簿数据结构**：考虑使用 `im` crate 的持久化数据结构支持快照
 2. **批量操作**：支持批量下单/取消
@@ -973,3 +1303,4 @@ trait TokenOperations {
 | 版本 | 日期 | 变更 |
 |------|------|------|
 | 0.1.0 | 2024-XX | 初始版本，支持二元和多元市场 |
+| 0.2.0 | 2025-02 | 添加跨问题转换 (CONVERT)，完善对称性设计文档 |

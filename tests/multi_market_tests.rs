@@ -188,3 +188,196 @@ fn test_multi_outcome_cancel() {
     let (_, asks) = exchange.get_orderbook("TEST", yes_id).unwrap();
     assert!(asks.is_empty());
 }
+
+// ============================================================================
+// Cross-Question Conversion Tests (NegRisk Core Feature)
+// ============================================================================
+
+/// Test basic cross-question conversion: BUY YES_C matches SELL NO_A + SELL NO_B
+/// In a 3-candidate market: NO_A + NO_B = YES_C + $1
+#[test]
+fn test_cross_question_convert_basic() {
+    let mut exchange = MultiExchange::new();
+    exchange.create_market("ELECTION");
+
+    // 3 candidates: A, B, C
+    let (yes_a, no_a) = exchange.add_question("ELECTION", 100).unwrap();
+    let (yes_b, no_b) = exchange.add_question("ELECTION", 100).unwrap();
+    let (yes_c, _no_c) = exchange.add_question("ELECTION", 100).unwrap();
+
+    // Sellers: SELL NO_A @ 0.35, SELL NO_B @ 0.35
+    // Total NO price = 0.70, implied YES_C price = 1 - 0.70 = 0.30
+    exchange
+        .place_limit_order("ELECTION", "seller_a", no_a, Side::Sell, dec!(0.35), dec!(100), 0)
+        .unwrap();
+    exchange
+        .place_limit_order("ELECTION", "seller_b", no_b, Side::Sell, dec!(0.35), dec!(100), 0)
+        .unwrap();
+
+    // Buyer: BUY YES_C @ 0.30 (should trigger conversion)
+    let result = exchange
+        .place_limit_order("ELECTION", "buyer", yes_c, Side::Buy, dec!(0.30), dec!(50), 0)
+        .unwrap();
+
+    // Should have 2 trades (one for each NO seller)
+    assert_eq!(result.trades.len(), 2);
+    assert_eq!(result.trades[0].match_type, MatchType::Convert);
+    assert_eq!(result.trades[1].match_type, MatchType::Convert);
+
+    // Each trade should be for 50 tokens
+    assert_eq!(result.trades[0].size, dec!(50));
+    assert_eq!(result.trades[1].size, dec!(50));
+
+    // Verify NO orderbooks are partially filled
+    let (_, asks_a) = exchange.get_orderbook("ELECTION", no_a).unwrap();
+    let (_, asks_b) = exchange.get_orderbook("ELECTION", no_b).unwrap();
+    assert_eq!(asks_a[0], (dec!(0.35), dec!(50))); // 100 - 50 remaining
+    assert_eq!(asks_b[0], (dec!(0.35), dec!(50)));
+}
+
+/// Test conversion doesn't trigger when prices don't cross
+#[test]
+fn test_cross_question_convert_no_match() {
+    let mut exchange = MultiExchange::new();
+    exchange.create_market("ELECTION");
+
+    let (yes_a, no_a) = exchange.add_question("ELECTION", 100).unwrap();
+    let (_yes_b, no_b) = exchange.add_question("ELECTION", 100).unwrap();
+    let (yes_c, _no_c) = exchange.add_question("ELECTION", 100).unwrap();
+
+    // Sellers: SELL NO_A @ 0.40, SELL NO_B @ 0.40
+    // Total = 0.80, implied YES_C = 0.20
+    exchange
+        .place_limit_order("ELECTION", "seller_a", no_a, Side::Sell, dec!(0.40), dec!(100), 0)
+        .unwrap();
+    exchange
+        .place_limit_order("ELECTION", "seller_b", no_b, Side::Sell, dec!(0.40), dec!(100), 0)
+        .unwrap();
+
+    // Buyer: BUY YES_C @ 0.15 (< 0.20, should NOT match)
+    let result = exchange
+        .place_limit_order("ELECTION", "buyer", yes_c, Side::Buy, dec!(0.15), dec!(50), 0)
+        .unwrap();
+
+    // No trades, order rests on book
+    assert!(result.trades.is_empty());
+    assert!(result.resting);
+}
+
+/// Test 4-candidate market conversion
+#[test]
+fn test_cross_question_convert_4_candidates() {
+    let mut exchange = MultiExchange::new();
+    exchange.create_market("ELECTION");
+
+    // 4 candidates: A, B, C, D
+    let (_yes_a, no_a) = exchange.add_question("ELECTION", 100).unwrap();
+    let (_yes_b, no_b) = exchange.add_question("ELECTION", 100).unwrap();
+    let (_yes_c, no_c) = exchange.add_question("ELECTION", 100).unwrap();
+    let (yes_d, _no_d) = exchange.add_question("ELECTION", 100).unwrap();
+
+    // Sellers: NO_A @ 0.25, NO_B @ 0.25, NO_C @ 0.25
+    // Total = 0.75, implied YES_D = 0.25
+    exchange
+        .place_limit_order("ELECTION", "s1", no_a, Side::Sell, dec!(0.25), dec!(100), 0)
+        .unwrap();
+    exchange
+        .place_limit_order("ELECTION", "s2", no_b, Side::Sell, dec!(0.25), dec!(100), 0)
+        .unwrap();
+    exchange
+        .place_limit_order("ELECTION", "s3", no_c, Side::Sell, dec!(0.25), dec!(100), 0)
+        .unwrap();
+
+    // Buyer: BUY YES_D @ 0.30 (>= 0.25, should match)
+    let result = exchange
+        .place_limit_order("ELECTION", "buyer", yes_d, Side::Buy, dec!(0.30), dec!(40), 0)
+        .unwrap();
+
+    // Should have 3 trades (one for each NO seller)
+    assert_eq!(result.trades.len(), 3);
+    for trade in &result.trades {
+        assert_eq!(trade.match_type, MatchType::Convert);
+        assert_eq!(trade.size, dec!(40));
+    }
+}
+
+/// Test partial conversion when one NO seller has less quantity
+#[test]
+fn test_cross_question_convert_partial() {
+    let mut exchange = MultiExchange::new();
+    exchange.create_market("ELECTION");
+
+    let (_yes_a, no_a) = exchange.add_question("ELECTION", 100).unwrap();
+    let (_yes_b, no_b) = exchange.add_question("ELECTION", 100).unwrap();
+    let (yes_c, _no_c) = exchange.add_question("ELECTION", 100).unwrap();
+
+    // NO_A has 100, NO_B only has 30
+    exchange
+        .place_limit_order("ELECTION", "s1", no_a, Side::Sell, dec!(0.35), dec!(100), 0)
+        .unwrap();
+    exchange
+        .place_limit_order("ELECTION", "s2", no_b, Side::Sell, dec!(0.35), dec!(30), 0)
+        .unwrap();
+
+    // Buyer wants 50, but can only get 30 (limited by NO_B)
+    let result = exchange
+        .place_limit_order("ELECTION", "buyer", yes_c, Side::Buy, dec!(0.30), dec!(50), 0)
+        .unwrap();
+
+    // Should match 30
+    assert_eq!(result.trades.len(), 2);
+    assert_eq!(result.trades[0].size, dec!(30));
+    assert_eq!(result.trades[1].size, dec!(30));
+
+    // Remaining 20 should rest on YES_C book
+    assert!(result.resting);
+    let (bids, _) = exchange.get_orderbook("ELECTION", yes_c).unwrap();
+    assert_eq!(bids[0], (dec!(0.30), dec!(20)));
+}
+
+/// Test conversion combined with other match types
+#[test]
+fn test_cross_question_convert_with_complementary() {
+    let mut exchange = MultiExchange::new();
+    exchange.create_market("ELECTION");
+
+    let (_yes_a, no_a) = exchange.add_question("ELECTION", 100).unwrap();
+    let (_yes_b, no_b) = exchange.add_question("ELECTION", 100).unwrap();
+    let (yes_c, _no_c) = exchange.add_question("ELECTION", 100).unwrap();
+
+    // First: direct seller of YES_C
+    exchange
+        .place_limit_order("ELECTION", "direct_seller", yes_c, Side::Sell, dec!(0.28), dec!(20), 0)
+        .unwrap();
+
+    // Then: NO sellers for conversion
+    exchange
+        .place_limit_order("ELECTION", "s1", no_a, Side::Sell, dec!(0.35), dec!(100), 0)
+        .unwrap();
+    exchange
+        .place_limit_order("ELECTION", "s2", no_b, Side::Sell, dec!(0.35), dec!(100), 0)
+        .unwrap();
+
+    // Buyer wants 50 YES_C @ 0.35
+    let result = exchange
+        .place_limit_order("ELECTION", "buyer", yes_c, Side::Buy, dec!(0.35), dec!(50), 0)
+        .unwrap();
+
+    // Should have:
+    // 1. Complementary match: 20 @ 0.28 from direct seller
+    // 2. Convert matches: 30 from NO sellers
+    assert!(result.trades.len() >= 1);
+
+    let complementary_trades: Vec<_> = result.trades.iter()
+        .filter(|t| t.match_type == MatchType::Complementary)
+        .collect();
+    let convert_trades: Vec<_> = result.trades.iter()
+        .filter(|t| t.match_type == MatchType::Convert)
+        .collect();
+
+    assert_eq!(complementary_trades.len(), 1);
+    assert_eq!(complementary_trades[0].size, dec!(20));
+
+    assert_eq!(convert_trades.len(), 2);
+    assert_eq!(convert_trades[0].size, dec!(30));
+}

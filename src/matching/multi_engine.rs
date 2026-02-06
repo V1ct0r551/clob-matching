@@ -135,7 +135,13 @@ impl MultiOutcomeEngine {
             self.match_complement_question(market_id, &mut taker_order, &mut result)?;
         }
 
-        // Phase 3: Add remaining to book
+        // Phase 3: Cross-question conversion (NegRisk)
+        // BUY YES_i can match with SELL NO_j for all j != i
+        if taker_order.remaining > Decimal::ZERO {
+            self.match_cross_question_convert(market_id, &mut taker_order, &mut result)?;
+        }
+
+        // Phase 4: Add remaining to book
         if taker_order.remaining > Decimal::ZERO && taker_order.is_active() {
             let market = self.markets.get_mut(market_id).unwrap();
             let question = market.get_question_for_token_mut(taker_order.token_id).unwrap();
@@ -360,6 +366,158 @@ impl MultiOutcomeEngine {
                     Side::Buy => complement_book.remove_empty_best_bid(),
                     Side::Sell => complement_book.remove_empty_best_ask(),
                 }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Cross-question conversion matching (NegRisk core feature)
+    ///
+    /// In a multi-outcome market with N questions:
+    /// - BUY YES_i can match with SELL NO_j for all j != i
+    /// - This is because: NO_1 + NO_2 + ... + NO_{i-1} + NO_{i+1} + ... + NO_N = YES_i + $(N-2)
+    ///
+    /// For 3 candidates: NO_A + NO_B = YES_C + $1
+    /// So: BUY YES_C @ 0.30 can match with SELL NO_A @ 0.35 + SELL NO_B @ 0.35
+    /// (0.35 + 0.35 = 0.70, and 1 - 0.70 = 0.30 = taker's price)
+    fn match_cross_question_convert(
+        &mut self,
+        market_id: &str,
+        taker_order: &mut Order,
+        result: &mut MultiMatchResult,
+    ) -> Result<()> {
+        // Only BUY YES triggers cross-question conversion
+        let market = self.markets.get(market_id).unwrap();
+        let taker_question = match market.get_question_for_token(taker_order.token_id) {
+            Some(q) => q,
+            None => return Ok(()),
+        };
+
+        // Must be buying YES token
+        if taker_order.side != Side::Buy || taker_order.token_id != taker_question.yes_token_id {
+            return Ok(());
+        }
+
+        // Need at least 2 questions for cross-question conversion
+        let n_questions = market.question_count();
+        if n_questions < 2 {
+            return Ok(());
+        }
+
+        let taker_question_idx = taker_question.index as usize;
+
+        loop {
+            if taker_order.remaining.is_zero() {
+                break;
+            }
+
+            // Find best SELL NO from each other question
+            let conversion_info = {
+                let market = self.markets.get_mut(market_id).unwrap();
+
+                // Collect best asks from NO books of other questions
+                let mut no_sellers: Vec<(usize, TokenId, Decimal, Decimal, OrderId, u32)> = Vec::new();
+                let mut total_no_price = Decimal::ZERO;
+                let mut min_available_size = taker_order.remaining;
+
+                for (idx, question) in market.questions.iter().enumerate() {
+                    if idx == taker_question_idx {
+                        continue;
+                    }
+
+                    // Get best ask from NO book
+                    let no_book = &question.no_book;
+                    if let Some(level) = no_book.best_ask_level() {
+                        if let Some(order) = level.front() {
+                            total_no_price += order.price;
+                            min_available_size = min_available_size.min(order.remaining);
+                            no_sellers.push((
+                                idx,
+                                order.token_id,
+                                order.price,
+                                order.remaining,
+                                order.id,
+                                order.fee_rate_bps,
+                            ));
+                        }
+                    }
+                }
+
+                // Need all other questions to have sellers
+                if no_sellers.len() != n_questions - 1 {
+                    None
+                } else {
+                    // Check price crossing: sum of NO prices + taker's YES price >= 1.0
+                    // Because: NO_others + YES_i = $1 collateral
+                    // Taker pays: taker_price for YES_i
+                    // Sellers receive: their NO prices
+                    // Total must cover: $1
+                    let implied_yes_price = Decimal::ONE - total_no_price;
+
+                    if taker_order.price >= implied_yes_price && min_available_size > Decimal::ZERO {
+                        Some((no_sellers, min_available_size, implied_yes_price))
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            let (no_sellers, match_size, exec_price) = match conversion_info {
+                Some(info) => info,
+                None => break,
+            };
+
+            // Execute the conversion
+            taker_order.fill(match_size);
+            let taker_fee = calculate_fee(taker_order.fee_rate_bps, exec_price, match_size);
+            let n_sellers = no_sellers.len();
+
+            // Fill all the NO sellers
+            for (q_idx, no_token_id, maker_price, _remaining, maker_id, maker_fee_bps) in no_sellers {
+                let maker_fee = calculate_fee(maker_fee_bps, maker_price, match_size);
+
+                // Update maker order in book
+                {
+                    let market = self.markets.get_mut(market_id).unwrap();
+                    let question = &mut market.questions[q_idx];
+                    let no_book = &mut question.no_book;
+
+                    if let Some(level) = no_book.best_ask_level_mut() {
+                        if let Some(maker_order) = level.front_mut() {
+                            maker_order.fill(match_size);
+                            let filled = !maker_order.is_active();
+                            level.update_total();
+
+                            if filled {
+                                level.pop_front();
+                                no_book.remove_from_index(maker_id);
+                                self.orders.remove(&maker_id);
+                                no_book.remove_empty_best_ask();
+                            }
+                        }
+                    }
+                }
+
+                // Record trade for each NO seller
+                let trade = self.create_trade(
+                    taker_order.id,
+                    maker_id,
+                    no_token_id,
+                    MatchType::Convert,
+                    maker_price,
+                    match_size,
+                    taker_order.side,
+                    taker_fee / Decimal::from(n_sellers),
+                    maker_fee,
+                );
+                result.trades.push(trade);
+                result.fills.push(Fill {
+                    order_id: maker_id,
+                    fill_amount: match_size,
+                    fill_price: maker_price,
+                    fee: maker_fee,
+                });
             }
         }
 

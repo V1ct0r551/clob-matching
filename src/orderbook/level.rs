@@ -35,6 +35,11 @@ impl PriceLevel {
         }
     }
 
+    /// Get immutable reference to front order
+    pub fn front(&self) -> Option<&Order> {
+        self.orders.front()
+    }
+
     /// Get mutable reference to front order
     pub fn front_mut(&mut self) -> Option<&mut Order> {
         self.orders.front_mut()
